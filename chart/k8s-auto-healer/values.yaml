@@ -19,6 +19,13 @@ startupGraceSeconds: 60       # don't judge pods that are still starting
 stuckTerminatingSeconds: 600
 crashloopMinRestarts: 5
 notifyWebhookUrl: ""          # Slack-compatible incoming webhook (optional)
+# error-rate outliers, for pods annotated autohealer.io/metrics-path: a pod is evicted when its 5xx ratio over the
+# window is at least minRatio and at least factor x its siblings' median + 5 points, failureThreshold loops in a row
+outliers:
+  windowSeconds: 60
+  minRequests: 20
+  minRatio: 0.1
+  factor: 3
 podMaxFailingFraction: 0.5    # circuit breaker: more than this share of checked pods failing at once = shared cause, stop evicting
 
 # Node remediation: cordon + drain nodes NotReady or under Memory/Disk/PID pressure past a

@@ -5,6 +5,11 @@ Every INTERVAL seconds (leader only):
 2. Functional checks: for opted-in pods that are Running and past the startup grace period,
    call http://<pod IP>:<port><path> in parallel. Failures go through the Policy; a REMEDIATE
    verdict evicts the pod (PDB-aware) so its controller replaces it.
+2b. Error-rate outliers (outliers.py): for pods that expose request counters
+   (autohealer.io/metrics-path), scrape /metrics, compute each pod's 5xx ratio over a window and
+   compare it with the other replicas of its workload. A pod that is much worse than its siblings
+   for N loops in a row goes through the same Policy and is evicted; when every replica fails at
+   once nothing is evicted (a shared cause) and it is reported instead.
 3. Stuck Terminating: Deployment/ReplicaSet pods still terminating long after their grace
    period (typically on a node that stopped responding) are force-deleted. StatefulSet pods are
    never force-deleted: two pods with the same identity could end up running.
@@ -23,7 +28,8 @@ INTERVAL_SECONDS, FAILURE_THRESHOLD, COOLDOWN_SECONDS, MAX_ACTIONS_PER_HOUR,
 STARTUP_GRACE_SECONDS, STUCK_TERMINATING_SECONDS, CRASHLOOP_MIN_RESTARTS, NOTIFY_WEBHOOK_URL,
 POD_NAMESPACE, POD_NAME (for leader election), POD_MAX_FAILING_FRACTION, NODE_REMEDIATION,
 NODE_NOT_READY_SECONDS, NODE_PRESSURE_SECONDS, NODE_RECOVERY_SECONDS, NODE_MAX_UNHEALTHY_FRACTION,
-NODE_MAX_ACTIONS_PER_HOUR, NODE_DRAIN.
+NODE_MAX_ACTIONS_PER_HOUR, NODE_DRAIN, OUTLIER_WINDOW_SECONDS, OUTLIER_MIN_REQUESTS,
+OUTLIER_MIN_RATIO, OUTLIER_FACTOR.
 """
 from __future__ import annotations
 
@@ -42,6 +48,7 @@ from .actions import Actions
 from .breaker import CircuitBreaker
 from .leader import LeaderElector
 from .nodes import NodeRemediator
+from .outliers import OutlierDetector, metrics_spec, parse_counts
 from .policy import ActionBudget, Policy, Verdict, WorkloadGuard
 
 log = logging.getLogger("healer")
@@ -53,6 +60,8 @@ CRASHLOOPS = Counter("healer_crashloops_detected_total", "Pods reported in Crash
 LEADER = Gauge("healer_is_leader", "1 if this replica is the active leader")
 CIRCUIT_OPEN = Gauge("healer_circuit_open", "1 while a circuit breaker is open (no actions in that scope)", ["scope"])
 NODE_ACTIONS = Counter("healer_node_actions_total", "Node remediation steps", ["action"])
+OUTLIERS = Counter("healer_outliers_detected_total", "Pods whose error ratio stood out from their siblings")
+SYSTEMIC = Counter("healer_systemic_errors_total", "Loops where every replica of a workload was failing")
 LOOP = Histogram("healer_loop_seconds", "Duration of one reconcile loop", buckets=(0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10))
 
 
@@ -67,6 +76,15 @@ def functional_check(pod, spec: P.CheckSpec) -> bool:
             return 200 <= r.status < 300
     except Exception:  # timeouts, connection errors, HTTP errors: all mean "not doing its job"
         return False
+
+
+def scrape(pod, spec) -> tuple[float, float] | None:
+    url = f"http://{pod.status.pod_ip}:{spec.port}{spec.path}"
+    try:
+        with urllib.request.urlopen(url, timeout=2) as r:
+            return parse_counts(r.read().decode("utf-8", "replace"), spec.metric, spec.code_label)
+    except Exception:  # an unreachable /metrics is not evidence of errors: skip this pod this loop
+        return None
 
 
 class Healer:
@@ -84,6 +102,11 @@ class Healer:
         self.pod_breaker = CircuitBreaker("pods", reset_timeout=float(env("COOLDOWN_SECONDS", "120")))
         self.max_failing_fraction = float(env("POD_MAX_FAILING_FRACTION", "0.5"))
         self.pool = ThreadPoolExecutor(max_workers=32)
+        self.outliers = OutlierDetector(window=float(env("OUTLIER_WINDOW_SECONDS", "60")),
+                                        min_requests=int(env("OUTLIER_MIN_REQUESTS", "20")),
+                                        min_ratio=float(env("OUTLIER_MIN_RATIO", "0.1")),
+                                        factor=float(env("OUTLIER_FACTOR", "3")))
+        self.reported_systemic: dict[str, float] = {}
 
         try:
             config.load_incluster_config()
@@ -114,7 +137,9 @@ class Healer:
     def run_once(self) -> None:
         pod_list = self.list_pods()
         live = {p.metadata.uid for p in pod_list}
-        self.policy.tracker.forget_missing(live)
+        # outlier verdicts are tracked under "<uid>:errors", apart from the functional check's streak
+        self.policy.tracker.forget_missing(live | {u + ":errors" for u in live})
+        self.outliers.forget_missing(live)
         self.policy.guard.finish_gone(live)
 
         # 2. functional checks, in parallel
@@ -148,6 +173,9 @@ class Healer:
                 SUPPRESSED.labels(verdict.value).inc()
                 log.info("held back %s/%s: %s", pod.metadata.namespace, pod.metadata.name, verdict.value)
 
+        # 2b. error-rate outliers
+        self.check_outliers(pod_list, now)
+
         # 3. stuck terminating
         for pod in pod_list:
             overdue = P.terminating_for(pod)
@@ -180,6 +208,64 @@ class Healer:
                 log.warning("node %s: %s %s", node or "-", action, detail)
             del self.nodes.log[:-100]
             CIRCUIT_OPEN.labels("nodes").set(1 if self.nodes.breaker.is_open else 0)
+
+    def check_outliers(self, pod_list, now: float) -> None:
+        scraped = []
+        for pod in pod_list:
+            spec = metrics_spec(pod)
+            if (spec and pod.status.phase == "Running" and pod.status.pod_ip and P.terminating_for(pod) is None
+                    and P.running_for(pod) >= self.startup_grace and P.workload_of(pod)):
+                scraped.append((pod, spec))
+        counts = list(self.pool.map(lambda ps: scrape(*ps), scraped))
+        groups: dict[str, list[str]] = {}
+        by_uid, thresholds = {}, {}
+        for (pod, spec), c in zip(scraped, counts):
+            if c is None:
+                continue
+            self.outliers.observe(pod.metadata.uid, now, *c)
+            groups.setdefault(P.workload_of(pod), []).append(pod.metadata.uid)
+            by_uid[pod.metadata.uid] = pod
+            thresholds[pod.metadata.uid] = spec.threshold
+        found, systemic = self.outliers.outliers(groups)
+        for workload in systemic:
+            SYSTEMIC.inc()
+            if now - self.reported_systemic.get(workload, 0) > 3600:
+                self.reported_systemic[workload] = now
+                msg = f"every replica of {workload} is returning errors: a shared cause, not evicting"
+                log.error(msg)
+                self.actions.notify(msg + ". Needs a human.")
+        for uid, pod in by_uid.items():
+            workload = P.workload_of(pod)
+            verdict = self.policy.decide(uid + ":errors", workload, uid not in found, thresholds[uid])
+            if uid in found and verdict == Verdict.NONE:
+                log.info("%s/%s stands out: %s", pod.metadata.namespace, pod.metadata.name, found[uid])
+            if verdict == Verdict.REMEDIATE and not self.pod_breaker.allow(now):
+                SUPPRESSED.labels("circuit_open").inc()
+            elif verdict == Verdict.REMEDIATE:
+                OUTLIERS.inc()
+                self.evict(pod, workload, "error_rate_outlier", "ErrorRateOutlier", found[uid], uid + ":errors")
+            elif verdict != Verdict.NONE:
+                SUPPRESSED.labels(verdict.value).inc()
+
+    def evict(self, pod, workload: str, reason: str, event_reason: str, why: str, track_key: str) -> None:
+        try:
+            result = self.actions.evict(pod)
+        except Exception as e:  # noqa: BLE001 - API errors feed the breaker
+            self.pod_breaker.record_failure(time.time(), f"evicting {pod.metadata.name} failed: {e}")
+            raise
+        self.pod_breaker.record_success(time.time())
+        REMEDIATIONS.labels(reason, result).inc()
+        name = f"{pod.metadata.namespace}/{pod.metadata.name}"
+        if result in ("evicted", "dry_run"):
+            self.policy.acted(pod.metadata.uid, workload)
+            self.policy.tracker.counts.pop(track_key, None)
+            msg = f"{why}; {'would evict (dry run)' if result == 'dry_run' else 'evicted so its controller replaces it'}"
+            log.warning("%s: %s", name, msg)
+            self.actions.event(pod, event_reason, msg)
+            self.actions.notify(f"{name}: {msg}")
+        else:
+            SUPPRESSED.labels(result).inc()
+            log.warning("%s: eviction not done: %s", name, result)
 
     def remediate(self, pod, workload: str, spec: P.CheckSpec) -> None:
         try:

@@ -1,4 +1,5 @@
-# The demo workload, opted in to functional checks on /work.
+# The demo workloads: `shop` opts in to functional checks on /work; `catalog` only exposes its request
+# counters (autohealer.io/metrics-path), for the error-rate outlier experiment.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -45,3 +46,48 @@ metadata:
 spec:
   maxUnavailable: 1
   selector: { matchLabels: { app: shop } }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: catalog
+  labels: { app: catalog }
+spec:
+  replicas: 3
+  selector: { matchLabels: { app: catalog } }
+  template:
+    metadata:
+      labels: { app: catalog }
+      annotations:
+        autohealer.io/metrics-path: /metrics
+        autohealer.io/metrics-port: "8080"
+        autohealer.io/failure-threshold: "3"   # loops in a row as an outlier before eviction
+    spec:
+      securityContext: { runAsNonRoot: true, seccompProfile: { type: RuntimeDefault } }
+      containers:
+        - name: app
+          image: healer-demo-app:local
+          imagePullPolicy: IfNotPresent
+          ports: [{ name: http, containerPort: 8080 }]
+          readinessProbe: { httpGet: { path: /ready, port: http }, periodSeconds: 5 }
+          livenessProbe: { httpGet: { path: /health, port: http }, periodSeconds: 10 }
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits: { memory: 128Mi }
+          securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: ["ALL"] } }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: catalog
+spec:
+  selector: { app: catalog }
+  ports: [{ name: http, port: 80, targetPort: http }]
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: catalog
+spec:
+  maxUnavailable: 1
+  selector: { matchLabels: { app: catalog } }

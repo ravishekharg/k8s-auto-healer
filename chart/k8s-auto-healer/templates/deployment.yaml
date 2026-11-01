@@ -46,6 +46,10 @@ spec:
             - { name: CRASHLOOP_MIN_RESTARTS, value: {{ .Values.crashloopMinRestarts | quote }} }
             - { name: NOTIFY_WEBHOOK_URL, value: {{ .Values.notifyWebhookUrl | quote }} }
             - { name: POD_MAX_FAILING_FRACTION, value: {{ .Values.podMaxFailingFraction | quote }} }
+            - { name: OUTLIER_WINDOW_SECONDS, value: {{ .Values.outliers.windowSeconds | quote }} }
+            - { name: OUTLIER_MIN_REQUESTS, value: {{ .Values.outliers.minRequests | quote }} }
+            - { name: OUTLIER_MIN_RATIO, value: {{ .Values.outliers.minRatio | quote }} }
+            - { name: OUTLIER_FACTOR, value: {{ .Values.outliers.factor | quote }} }
             - { name: NODE_REMEDIATION, value: {{ .Values.nodeRemediation.enabled | quote }} }
             - { name: NODE_NOT_READY_SECONDS, value: {{ .Values.nodeRemediation.notReadySeconds | quote }} }
             - { name: NODE_PRESSURE_SECONDS, value: {{ .Values.nodeRemediation.pressureSeconds | quote }} }
