@@ -26,6 +26,26 @@ Measured 2026-10-13 on a kind cluster (Kubernetes 1.34); CI runs the same experi
 The event the healer left on the pod: `failed functional check /work on port 8080 3 times in a
 row; evicted so its controller replaces it`.
 
+## Error-rate outliers (opt-in: `autohealer.io/metrics-path`)
+
+Some broken replicas never hang: a corrupted local cache or one bad connection makes a pod fail a share of
+real requests while `/health`, readiness and often a single functional check still pass. The healer reads each
+opted-in pod's request counters straight from its `/metrics` (no Prometheus server needed), computes its 5xx
+ratio over a window, and evicts a pod only when it is **far worse than its sibling replicas** (at least 10%, and
+at least 3× the siblings' median + 5 points, three loops in a row). When every replica fails at once, none
+stands out, so nothing is evicted: that's a shared cause, and it is reported for a human.
+
+`scripts/outlier-experiment.sh` (kind, 3 replicas, traffic every 0.1 s, one or all pods switched to fail 50% of
+`/work` with `POST /degrade`; CI, 2026-11-01):
+
+| Same failure, 90 s window | Requests | Failed | Error rate in the last 20 s | Pods replaced |
+|---|---|---|---|---|
+| One bad replica, Kubernetes alone | 855 | 152 (18%) | 19%: never recovers | 0 |
+| One bad replica, with the healer | 849 | **24 (3%)** | **0%** | 1 |
+| Every replica bad (shared cause), with the healer | 852 | 411 | 51% | **0**: correctly left alone |
+
+Design: [`docs/architecture.md`](docs/architecture.md#outlier-detection-in-detail).
+
 ## Node remediation (opt-in: `nodeRemediation.enabled=true`)
 Nodes NotReady or under memory/disk/PID pressure past a threshold are cordoned and drained
 (Eviction API, PDB-aware), one node at a time under a separate hourly budget, and uncordoned when
@@ -92,7 +112,7 @@ Metrics: `healer_checks_total{result}`, `healer_remediations_total{reason,result
 ## Run it
 
 ```bash
-python -m pytest -q tests                      # 19 unit tests: policy, pod parsing, leader election
+python -m pytest -q tests                      # 44 unit tests
 kind create cluster --name healer
 docker build -t healer:local . && docker build -t healer-demo-app:local demo/app
 kind load docker-image healer:local healer-demo-app:local --name healer
@@ -105,8 +125,9 @@ helm install healer chart/k8s-auto-healer -n healer-system --create-namespace --
 ## Status
 | Part | Status |
 |---|---|
-| Unit tests | 35 passing (policy, pods, leader election, circuit breaker, node remediation) |
+| Unit tests | 44 passing (policy, pods, leader election, circuit breaker, node remediation, outliers) |
 | Functional-check remediation | Verified by the experiment above (local kind and CI) |
+| Error-rate outliers | Verified by the outlier experiment (CI): bad replica replaced, shared failure left alone |
 | Leader election | Unit-tested against a fake Lease API with resourceVersion conflicts |
 | Stuck-Terminating and CrashLoop reporting | Implemented and unit-tested at the parsing level; not exercised in the experiment |
 | Node remediation | NotReady -> cordon/drain/uncordon verified live (table above); circuit breaker unit-tested, live check in CI |
