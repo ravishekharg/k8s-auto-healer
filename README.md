@@ -44,7 +44,7 @@ stands out, so nothing is evicted: that's a shared cause, and it is reported for
 | One bad replica, with the healer | 849 | **24 (3%)** | **0%** | 1 |
 | Every replica bad (shared cause), with the healer | 852 | 411 | 51% | **0**: correctly left alone |
 
-Design: [`docs/architecture.md`](docs/architecture.md#outlier-detection-in-detail).
+Design: [`docs/architecture.md`](docs/architecture.md#outlier-detection-in-detail). Code walkthrough for explaining it: [`docs/code-walkthrough.md`](docs/code-walkthrough.md).
 
 ## Node remediation (opt-in: `nodeRemediation.enabled=true`)
 Nodes NotReady or under memory/disk/PID pressure past a threshold are cordoned and drained

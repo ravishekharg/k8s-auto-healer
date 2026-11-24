@@ -65,8 +65,10 @@ class CircuitBreaker:
     def allow(self, now: float) -> bool:
         if self.state == State.CLOSED:
             return True
+        # OPEN moves to HALF_OPEN lazily, on the first check after the timeout (no timer thread needed)
         if self.state == State.OPEN and now - self.opened_at >= self.reset_timeout:
             self._set(State.HALF_OPEN, now, "reset timeout elapsed: one trial action")
+        # HALF_OPEN lets exactly ONE probe action through; its record_success/record_failure decides the state
         if self.state == State.HALF_OPEN and not self.trial_in_flight:
             self.trial_in_flight = True
             return True

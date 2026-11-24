@@ -87,10 +87,14 @@ class OutlierDetector:
         self.series: dict[str, _Series] = {}
 
     def observe(self, uid: str, now: float, total: float, errors: float) -> None:
+        # Prometheus counters only ever go up, so the activity in a window is "latest value minus the value at
+        # the start of the window". We keep a short history of samples per pod to have that starting point.
         s = self.series.setdefault(uid, _Series())
         if s.samples and total < s.samples[-1][1]:       # counter reset (container restarted): start over
             s.samples.clear()
         s.samples.append((now, total, errors))
+        # Sliding window: drop the oldest sample while the SECOND oldest is still old enough to start the window,
+        # so samples[0] is always the newest sample at or before (now - window).
         while len(s.samples) > 2 and now - s.samples[1][0] >= self.window:
             s.samples.popleft()                          # keep the oldest sample at or before now - window
 
@@ -99,8 +103,9 @@ class OutlierDetector:
         s = self.series.get(uid)
         if not s or len(s.samples) < 2:
             return None
+        # tuples are (time, total, errors): t0/t1 here are request TOTALS, e0/e1 error totals
         (_, t0, e0), (_, t1, e1) = s.samples[0], s.samples[-1]
-        n = t1 - t0
+        n = t1 - t0                                      # requests served during the window
         return (n, (e1 - e0) / n if n > 0 else 0.0)
 
     def forget_missing(self, live: set[str]) -> None:
@@ -112,17 +117,22 @@ class OutlierDetector:
         """For workload -> pod uids: ({outlier uid: reason}, [workloads where every replica is failing])."""
         found, systemic = {}, []
         for workload, uids in groups.items():
+            # ignore pods with too little traffic: 1 error out of 2 requests is 50% but means nothing
             rates = {u: r for u in uids if (r := self.rate(u)) and r[0] >= self.min_requests}
             if len(rates) < 3:                           # need at least two siblings to compare with
                 continue
             bad = []
             for u, (n, ratio) in rates.items():
+                # Compare each pod with the MEDIAN of its siblings (not the mean): one other bad pod can't drag
+                # the baseline up and hide this one. The +margin stops tiny baselines (0.1% vs 0.4%) counting.
                 others = [r for v, (_, r) in rates.items() if v != u]
                 baseline = statistics.median(others)
                 if ratio >= self.min_ratio and ratio >= self.factor * baseline + self.margin:
                     bad.append(u)
                     found[u] = (f"{ratio:.0%} of {int(n)} requests failed in the last {int(self.window)}s, "
                                 f"siblings' median {baseline:.0%}")
+            # Every replica bad, so none stands out from the others: a shared cause (dependency down, bad config
+            # rollout). Report it, don't evict: restarting all replicas wouldn't fix it.
             if not bad and all(r >= self.min_ratio for _, r in rates.values()):
                 systemic.append(workload)
         return found, systemic

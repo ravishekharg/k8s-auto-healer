@@ -50,15 +50,21 @@ class LeaderElector:
 
         spec = lease.spec
         holder = spec.holder_identity
+        # The lease is up for grabs if its holder hasn't renewed within the lease duration (it crashed or lost
+        # its network); otherwise someone else is a live leader and we stay a follower.
         expired = (spec.renew_time is None or
                    (self._now() - spec.renew_time).total_seconds() > (spec.lease_duration_seconds or self.lease_seconds))
         if holder not in (None, "", self.identity) and not expired:
             return self._set(False)
 
+        # Either we already hold it (renew) or it's free/expired (take over). A takeover bumps the transition
+        # counter and resets the acquire time; a renewal keeps both.
         transitions = (spec.lease_transitions or 0) + (0 if holder == self.identity else 1)
         acquire = spec.acquire_time if holder == self.identity else None
         lease.spec = self._spec(acquire_time=acquire, transitions=transitions)
         try:
+            # Optimistic concurrency: the write includes the resourceVersion we READ. If two followers race for an
+            # expired lease, the API server accepts the first write and rejects the second with 409 Conflict.
             self.api.replace_namespaced_lease(self.name, self.namespace, lease)   # carries resourceVersion
             return self._set(True)
         except ApiException as e:

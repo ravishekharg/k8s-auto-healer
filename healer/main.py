@@ -137,21 +137,29 @@ class Healer:
     def run_once(self) -> None:
         pod_list = self.list_pods()
         live = {p.metadata.uid for p in pod_list}
+        # Housekeeping: drop state for pods that no longer exist (keeps memory bounded), and mark a workload's
+        # remediation finished once the pod we evicted is gone, which re-allows actions on that workload.
         # outlier verdicts are tracked under "<uid>:errors", apart from the functional check's streak
         self.policy.tracker.forget_missing(live | {u + ":errors" for u in live})
         self.outliers.forget_missing(live)
         self.policy.guard.finish_gone(live)
 
         # 2. functional checks, in parallel
+        # Only pods that opted in, are Running with an IP, aren't shutting down, are past the startup grace
+        # period (a warming-up pod isn't broken) and are owned by a controller (a bare pod evicted would never
+        # come back) are checked.
         candidates = []
         for pod in pod_list:
             spec = P.check_spec(pod)
             if (spec and pod.status.phase == "Running" and pod.status.pod_ip and P.terminating_for(pod) is None
                     and P.running_for(pod) >= self.startup_grace and P.workload_of(pod)):
                 candidates.append((pod, spec))
+        # HTTP checks are I/O-bound, so a thread pool checks every pod at once instead of one by one
         results = list(self.pool.map(lambda ps: functional_check(*ps), candidates))
         now = time.time()
         failing = results.count(False)
+        # Systemic-failure breaker: if most checked pods fail TOGETHER, the cause is shared (database, network),
+        # and evicting healthy-but-blocked pods would only add churn. Needs at least 4 pods to be meaningful.
         if len(results) >= 4 and failing / len(results) > self.max_failing_fraction:
             reason = f"{failing} of {len(results)} checked pods failing at once"
             if self.pod_breaker.trip(now, reason):
@@ -163,6 +171,8 @@ class Healer:
         for (pod, spec), healthy in zip(candidates, results):
             CHECKS.labels("pass" if healthy else "fail").inc()
             workload = P.workload_of(pod)
+            # The policy decides (N failures in a row, one pod per workload, cooldown, hourly budget); the
+            # breaker can still veto it. Every held-back action is counted so suppression is visible.
             verdict = self.policy.decide(pod.metadata.uid, workload, healthy, spec.threshold)
             if verdict == Verdict.REMEDIATE and not self.pod_breaker.allow(now):
                 SUPPRESSED.labels("circuit_open").inc()
@@ -177,6 +187,9 @@ class Healer:
         self.check_outliers(pod_list, now)
 
         # 3. stuck terminating
+        # Only ReplicaSet (Deployment) pods: their replacement gets a new name, so force-deleting is safe.
+        # A StatefulSet pod keeps its identity; force-deleting it while the old one may still run could give two
+        # pods the same identity (split brain on its volume), so those are left for a human.
         for pod in pod_list:
             overdue = P.terminating_for(pod)
             if overdue is not None and overdue > self.stuck_after and P.owner_kind(pod) == "ReplicaSet":
@@ -217,6 +230,8 @@ class Healer:
                     and P.running_for(pod) >= self.startup_grace and P.workload_of(pod)):
                 scraped.append((pod, spec))
         counts = list(self.pool.map(lambda ps: scrape(*ps), scraped))
+        # Record each pod's counters, and group pods by workload: an outlier is only meaningful compared with
+        # the other replicas of the SAME service.
         groups: dict[str, list[str]] = {}
         by_uid, thresholds = {}, {}
         for (pod, spec), c in zip(scraped, counts):
@@ -227,6 +242,7 @@ class Healer:
             by_uid[pod.metadata.uid] = pod
             thresholds[pod.metadata.uid] = spec.threshold
         found, systemic = self.outliers.outliers(groups)
+        # "every replica failing" is reported (at most hourly per workload), never acted on
         for workload in systemic:
             SYSTEMIC.inc()
             if now - self.reported_systemic.get(workload, 0) > 3600:
@@ -236,6 +252,8 @@ class Healer:
                 self.actions.notify(msg + ". Needs a human.")
         for uid, pod in by_uid.items():
             workload = P.workload_of(pod)
+            # Reuse the same Policy as functional checks: "stood out this loop" counts as a failed check, so a
+            # pod must be an outlier N loops in a row (one noisy window is not enough) before it's evicted.
             verdict = self.policy.decide(uid + ":errors", workload, uid not in found, thresholds[uid])
             if uid in found and verdict == Verdict.NONE:
                 log.info("%s/%s stands out: %s", pod.metadata.namespace, pod.metadata.name, found[uid])
@@ -293,6 +311,8 @@ class Healer:
         while True:
             started = time.monotonic()
             try:
+                # Every replica runs this loop, but only the Lease holder acts; followers just keep trying, so
+                # one takes over within the lease duration if the leader dies.
                 leader = self.elector.try_acquire_or_renew()
                 LEADER.set(1 if leader else 0)
                 if leader:
@@ -300,6 +320,7 @@ class Healer:
                         self.run_once()
             except Exception:  # keep the controller alive; the next loop retries
                 log.exception("reconcile loop failed")
+            # sleep only for what's left of the interval, so a slow loop doesn't push every later loop back
             time.sleep(max(0.0, self.interval - (time.monotonic() - started)))
 
 

@@ -94,7 +94,9 @@ class Policy:
     def decide(self, pod_uid: str, workload: str, healthy: bool, threshold: int | None = None,
                now: float | None = None) -> Verdict:
         now = time.time() if now is None else now
-        failures = self.tracker.record(pod_uid, healthy)
+        # Gates in order, cheapest and most local first: is this pod persistently failing? is its workload free
+        # to lose a replica right now? is the cluster-wide hourly budget left? Only all three yield REMEDIATE.
+        failures = self.tracker.record(pod_uid, healthy)          # a pass resets the streak to 0
         if failures < (threshold or self.failure_threshold):
             return Verdict.NONE
         blocked = self.guard.blocked_by(workload, now)
